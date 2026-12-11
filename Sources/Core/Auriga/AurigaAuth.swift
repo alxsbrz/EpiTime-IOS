@@ -118,16 +118,55 @@ enum AurigaAuthFlow {
         return Attempt(url: components.url!, verifier: verifier, state: state)
     }
 
-    /// Keycloak returns the code either in the query or inside the fragment's query part.
-    static func code(in url: URL) -> (code: String, state: String?)? {
-        func parse(_ query: String) -> (String, String?)? {
-            let items = URLComponents(string: "?\(query)")?.queryItems ?? []
-            guard let code = items.first(where: { $0.name == "code" })?.value else { return nil }
-            return (code, items.first(where: { $0.name == "state" })?.value)
+    /// How a login ends once the browser is sent back to Auriga.
+    enum Callback {
+        case code(String)
+        case failure(String)
+    }
+
+    /// Whether `url` is Keycloak sending the browser back to Auriga, i.e. the login is over.
+    ///
+    /// Only that hop may be read: when the student signs in with Microsoft, Microsoft's
+    /// redirect to Keycloak's broker endpoint also carries `code` and `state`, but those
+    /// belong to Keycloak's own exchange with Microsoft and must be let through.
+    static func isRedirect(_ url: URL) -> Bool {
+        guard let expected = URLComponents(string: Auriga.redirectURI),
+              let actual = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return actual.scheme?.lowercased() == expected.scheme?.lowercased()
+            && actual.host?.lowercased() == expected.host?.lowercased()
+    }
+
+    /// The outcome of `attempt` if `url` is the redirect back to Auriga, `nil` for any other page.
+    static func callback(for url: URL, attempt: Attempt) -> Callback? {
+        guard isRedirect(url) else { return nil }
+        let parameters = callbackParameters(in: url)
+        if let error = parameters["error"] {
+            return .failure(parameters["error_description"] ?? "Connexion Auriga refusée (\(error)).")
         }
-        if let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.query, let found = parse(query) { return found }
-        if let fragment = url.fragment, let index = fragment.firstIndex(of: "?"), let found = parse(String(fragment[fragment.index(after: index)...])) { return found }
-        return nil
+        guard let code = parameters["code"] else {
+            return .failure("Retour d'Auriga inattendu. Ferme cette page et réessaie.")
+        }
+        guard parameters["state"] == attempt.state else { return .failure("État OAuth invalide.") }
+        return .code(code)
+    }
+
+    /// Keycloak puts its parameters either in the query or inside the fragment's query part.
+    private static func callbackParameters(in url: URL) -> [String: String] {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return [:] }
+        var queries: [String] = []
+        if let fragment = components.percentEncodedFragment, let index = fragment.firstIndex(of: "?") {
+            queries.append(String(fragment[fragment.index(after: index)...]))
+        }
+        if let query = components.percentEncodedQuery { queries.append(query) }
+
+        var parameters: [String: String] = [:]
+        for query in queries { // The real query comes last, so it wins over the fragment.
+            let formEncoded = query.replacingOccurrences(of: "+", with: "%20")
+            for item in URLComponents(string: "?\(formEncoded)")?.queryItems ?? [] {
+                if let value = item.value { parameters[item.name] = value }
+            }
+        }
+        return parameters
     }
 
     static func finish(code: String, attempt: Attempt) async throws -> AurigaTokens {
@@ -188,25 +227,27 @@ struct AurigaLoginWebView {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            guard !finished, let url = navigationAction.request.url else {
+            guard !finished,
+                  navigationAction.targetFrame?.isMainFrame != false,
+                  let url = navigationAction.request.url,
+                  let callback = AurigaAuthFlow.callback(for: url, attempt: parent.attempt)
+            else {
                 decisionHandler(.allow)
                 return
             }
-            if let found = AurigaAuthFlow.code(in: url) {
-                finished = true
-                decisionHandler(.cancel)
-                if let state = found.state, state != parent.attempt.state {
-                    parent.onFailure("État OAuth invalide.")
-                } else {
-                    parent.onCode(found.code)
-                }
-                return
+            finished = true
+            decisionHandler(.cancel)
+            switch callback {
+            case .code(let code): parent.onCode(code)
+            case .failure(let message): parent.onFailure(message)
             }
-            decisionHandler(.allow)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            guard !finished else { return }
+            let nsError = error as NSError
+            // A page replaced by the next one before it finished loading is not a failure.
+            let superseded = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+            guard !finished, !superseded else { return }
             parent.onFailure(error.localizedDescription)
         }
     }
